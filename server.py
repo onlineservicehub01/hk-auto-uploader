@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HK Auto Uploader — Owner: Hammad.
+"""HK Auto Uploader — HK Auto Uploader.
 Auto uploading system: Google Doc links -> download -> auto title /
 description / hashtags / thumbnail -> Facebook Page / YouTube upload
 on schedule. Report inside the app.
@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "8090"))
 DB = os.path.join(ROOT, "hk.db")
 ADMIN_GMAILS = {"hammadkhalidjee988@gmail.com", "hammadkhalidjee985@gmail.com"}
-OWNER = "Hammad"
+OWNER = "HK Auto Uploader"
 _lock = threading.Lock()
 _sessions = {}
 

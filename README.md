@@ -1,5 +1,5 @@
 # HK Auto Uploader
-Owner: Hammad. Admin Gmails: hammadkhalidjee988@gmail.com, hammadkhalidjee985@gmail.com.
+HK Auto Uploader. Admin Gmails: hammadkhalidjee988@gmail.com, hammadkhalidjee985@gmail.com.
 Auto: Google Doc links -> download -> auto title/description/hashtags/thumbnail -> Facebook/YouTube upload on schedule. Report in app.
 Offline: queue persists in SQLite, waiting-for-internet status, auto-resume with backoff, yt-dlp -c resume. Actual transfer needs internet.
 Honest limit: real Facebook/YouTube upload needs one-time OAuth/token connect; without it jobs are prepared as ready, never faked live.
