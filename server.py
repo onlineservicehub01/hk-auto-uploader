@@ -8,7 +8,7 @@ connect (Facebook Graph token / YouTube Data API OAuth). Without it,
 jobs are prepared and marked ready, never faked as uploaded.
 """
 import hashlib, hmac, json, os, re, secrets, socket, sqlite3, subprocess, threading, time
-import urllib.request, urllib.error
+import urllib.request, urllib.error, urllib.parse, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -20,6 +20,9 @@ ADMIN_CAPACITY = 102  # Admins max 102; Members unlimited, koi member limit nahi
 OWNER = "HK Auto Uploader"
 _lock = threading.Lock()
 _sessions = {}
+_fb_states = {}
+FB_SCOPES = "public_profile,pages_show_list,pages_manage_posts,pages_read_engagement,pages_manage_engagement"
+FB_REDIRECT = "https://hk-auto-uploader.onrender.com/auth/facebook/callback"
 
 def db():
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
@@ -33,6 +36,7 @@ def db():
     CREATE TABLE IF NOT EXISTS access_grants(id INTEGER PRIMARY KEY, target_id INTEGER, gmail TEXT, created REAL, UNIQUE(target_id,gmail));
     CREATE TABLE IF NOT EXISTS credentials(gmail TEXT PRIMARY KEY, salt TEXT, pw_hash TEXT, created REAL);
     CREATE TABLE IF NOT EXISTS admins(gmail TEXT PRIMARY KEY, added_by TEXT, created REAL);
+    CREATE TABLE IF NOT EXISTS fb_pages(id INTEGER PRIMARY KEY, account_id INTEGER, page_id TEXT, name TEXT, owner_gmail TEXT, selected INTEGER DEFAULT 0, created REAL, UNIQUE(owner_gmail,page_id));
     """)
     for tbl,col,typ in [("accounts","owner_gmail","TEXT DEFAULT ''"),("targets","owner_gmail","TEXT DEFAULT ''"),
                         ("targets","paused","INTEGER DEFAULT 0"),("targets","ref","TEXT DEFAULT ''"),
@@ -68,6 +72,48 @@ def check_or_set_password(gmail, password):
             (key, salt, pw_hash(password, salt), time.time()))
         return True, True
     return hmac.compare_digest(pw_hash(password, row["salt"]), row["pw_hash"]), False
+
+
+# ---------- Facebook Meta OAuth (full access) ----------
+def _enc_key():
+    k=os.environ.get("HK_SECRET","")
+    if not k:
+        row=one("SELECT v FROM settings WHERE k='hk_secret'")
+        if row: k=row["v"]
+        else:
+            k=secrets.token_hex(32); run("INSERT OR IGNORE INTO settings(k,v) VALUES('hk_secret',?)",(k,))
+    return hashlib.sha256(k.encode()).digest()
+def enc_secret(plain):
+    # Token/secret encrypted at rest (HMAC keystream XOR + integrity tag); plain kabhi DB/UI mein nahi.
+    if not plain: return ""
+    nonce=secrets.token_bytes(16); data=plain.encode(); out=bytearray(); ctr=0
+    while len(out)<len(data):
+        out+=hmac.new(_enc_key(),nonce+ctr.to_bytes(4,"big"),hashlib.sha256).digest(); ctr+=1
+    cipher=bytes(a^b for a,b in zip(data,out)); tag=hmac.new(_enc_key(),nonce+cipher,hashlib.sha256).digest()[:16]
+    return "enc:"+base64.urlsafe_b64encode(nonce+tag+cipher).decode()
+def dec_secret(val):
+    if not val: return ""
+    if not val.startswith("enc:"): return val
+    try:
+        raw=base64.urlsafe_b64decode(val[4:].encode()); nonce,tag,cipher=raw[:16],raw[16:32],raw[32:]
+        if not hmac.compare_digest(tag,hmac.new(_enc_key(),nonce+cipher,hashlib.sha256).digest()[:16]): return ""
+        out=bytearray(); ctr=0
+        while len(out)<len(cipher):
+            out+=hmac.new(_enc_key(),nonce+ctr.to_bytes(4,"big"),hashlib.sha256).digest(); ctr+=1
+        return bytes(a^b for a,b in zip(cipher,out)).decode()
+    except Exception: return ""
+def meta_app():
+    app_id=os.environ.get("FB_APP_ID",""); secret=os.environ.get("FB_APP_SECRET","")
+    if not app_id:
+        row=one("SELECT v FROM settings WHERE k='meta_app'")
+        if row:
+            try:
+                d=json.loads(row["v"]); app_id=d.get("app_id",""); secret=dec_secret(d.get("app_secret_enc",""))
+            except Exception: pass
+    return app_id, secret
+def graph_get(path, params):
+    url="https://graph.facebook.com/v21.0/"+path+"?"+urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url,timeout=30) as r: return json.load(r)
 
 # ---------- auto title / description / hashtags ----------
 STOP = set("the a an and or of to in on for with is are this that you your".split())
@@ -124,7 +170,7 @@ def make_thumbnail(video, workdir):
 
 # ---------- upload adapters (honest) ----------
 def upload_facebook(target, account, video, caption):
-    token = (account or {}).get("token") or ""
+    token = dec_secret((account or {}).get("token") or "")
     if not token:
         return None, "Facebook token connect nahi — ek baar connect karein, phir auto upload hoga"
     # Graph API resumable reel upload needs Page token; simple video post:
@@ -240,7 +286,50 @@ class H(BaseHTTPRequestHandler):
             b = open(f, "rb").read()
             self.send_response(200); self.send_header("Content-Type", "text/html" if p != "/sw.js" else "text/javascript")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+
+        if p == "/auth/facebook/start":
+            q=parse_qs(urlparse(self.path).query); gmail=_sessions.get(q.get("session",[""])[0],"")
+            if not gmail:
+                self.send_response(302); self.send_header("Location","/?fb=login-first"); self.end_headers(); return
+            app_id,secret=meta_app()
+            if not app_id or not secret:
+                self.send_response(302); self.send_header("Location","/?fb=setup-needed"); self.end_headers(); return
+            state=secrets.token_urlsafe(24); _fb_states[state]=(gmail,time.time())
+            url="https://www.facebook.com/v21.0/dialog/oauth?"+urllib.parse.urlencode(
+                {"client_id":app_id,"redirect_uri":FB_REDIRECT,"state":state,"scope":FB_SCOPES,"response_type":"code"})
+            self.send_response(302); self.send_header("Location",url); self.end_headers(); return
+        if p == "/auth/facebook/callback":
+            q=parse_qs(urlparse(self.path).query); state=q.get("state",[""])[0]; code=q.get("code",[""])[0]
+            saved=_fb_states.pop(state,None)
+            def back(msg):
+                self.send_response(302); self.send_header("Location","/?fb="+msg); self.end_headers()
+            if not saved or time.time()-saved[1]>900 or not code: return back("error")
+            gmail=saved[0]; app_id,secret=meta_app()
+            try:
+                short=graph_get("oauth/access_token",{"client_id":app_id,"client_secret":secret,"redirect_uri":FB_REDIRECT,"code":code})
+                longt=graph_get("oauth/access_token",{"grant_type":"fb_exchange_token","client_id":app_id,"client_secret":secret,"fb_exchange_token":short["access_token"]})
+                user_token=longt.get("access_token",short["access_token"])  # long-lived user token
+                me=graph_get("me",{"fields":"id,name","access_token":user_token})
+                pages=graph_get("me/accounts",{"fields":"id,name,access_token","limit":"100","access_token":user_token}).get("data",[])
+                acc=one("SELECT id FROM accounts WHERE kind='facebook' AND ref=? AND owner_gmail=?",(me["id"],gmail))
+                if acc:
+                    run("UPDATE accounts SET name=?,token=? WHERE id=?",(me.get("name","Facebook"),enc_secret(user_token),acc["id"])); acc_id=acc["id"]
+                else:
+                    acc_id=run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",
+                        ("facebook",me.get("name","Facebook"),me["id"],enc_secret(user_token),gmail,time.time()))
+                for pg in pages:
+                    pa=one("SELECT id FROM accounts WHERE kind='facebook' AND ref=? AND owner_gmail=?",(pg["id"],gmail))
+                    if pa: run("UPDATE accounts SET name=?,token=? WHERE id=?",(pg.get("name","Page"),enc_secret(pg.get("access_token","")),pa["id"])); pa_id=pa["id"]
+                    else: pa_id=run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",
+                        ("facebook",pg.get("name","Page"),pg["id"],enc_secret(pg.get("access_token","")),gmail,time.time()))
+                    run("INSERT INTO fb_pages(account_id,page_id,name,owner_gmail,created) VALUES(?,?,?,?,?) ON CONFLICT(owner_gmail,page_id) DO UPDATE SET account_id=excluded.account_id,name=excluded.name",
+                        (pa_id,pg["id"],pg.get("name","Page"),gmail,time.time()))
+                return back("connected")
+            except Exception:
+                return back("error")
         if not self.authed(): return self.send_json({"error": "login"}, 401)
+        if p == "/api/facebook/status":
+            return self.send_json({"configured":bool(meta_app()[0] and meta_app()[1]),"redirect_uri":FB_REDIRECT,"scopes":FB_SCOPES})
         if p == "/api/admin/board":
             if not self.is_admin(): return self.send_json({"error":"admin only"},403)
             return self.send_json({"admins":admin_list(),"admin_capacity":ADMIN_CAPACITY,"members_unlimited":True,"members":rows("SELECT * FROM members ORDER BY created"),
@@ -263,6 +352,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"gmail":g,"is_admin":self.is_admin(),"member_status":self.member_status(),
                 "accounts":acc,"targets":tgt,"docs":doc,"jobs":job,
                 "settings":json.loads(srow["v"]) if srow else {},
+                "facebook":{"configured":bool(meta_app()[0] and meta_app()[1]),"app_id":meta_app()[0],"redirect_uri":FB_REDIRECT,"scopes":FB_SCOPES,
+                "pages":rows("SELECT id,account_id,page_id,name,owner_gmail,selected FROM fb_pages") if self.is_admin() else rows("SELECT id,account_id,page_id,name,owner_gmail,selected FROM fb_pages WHERE owner_gmail=?",(g,))},
                 "report":rows("SELECT status,COUNT(*) n FROM jobs GROUP BY status") if self.is_admin() else
                     [{"status":st,"n":sum(1 for j in job if j["status"]==st)} for st in sorted({j["status"] for j in job})]})
         self.send_json({"error": "not found"}, 404)
@@ -382,6 +473,32 @@ class H(BaseHTTPRequestHandler):
                 threading.Thread(target=process_target,args=(t,),daemon=True).start()
             else: return self.send_json({"error":"unknown action"},400)
             return self.send_json({"ok":True,"action":a})
+
+        if p == "/api/facebook/app-settings":
+            if not self.is_admin(): return self.send_json({"error":"admin only"},403)
+            app_id=(d.get("app_id") or "").strip(); secret=(d.get("app_secret") or "").strip()
+            if not app_id: return self.send_json({"error":"Meta App ID likhein"},400)
+            old_id,old_secret=meta_app()
+            if not secret: secret=old_secret
+            if not secret: return self.send_json({"error":"Meta App Secret likhein"},400)
+            run("INSERT INTO settings(k,v) VALUES('meta_app',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (json.dumps({"app_id":app_id,"app_secret_enc":enc_secret(secret)}),))
+            return self.send_json({"ok":True,"configured":True,"redirect_uri":FB_REDIRECT})
+        if p == "/api/facebook/select-page":
+            if not self.can_write(): return self.send_json({"error":"Member approval baqi hai"},403)
+            pg=one("SELECT * FROM fb_pages WHERE id=?",(d.get("fb_page_id"),))
+            if not pg: return self.send_json({"error":"Page nahi mila — pehlay Login with Facebook karein"},404)
+            if not self.is_admin() and pg["owner_gmail"]!=self.gmail(): return self.send_json({"error":"access nahi"},403)
+            t=one("SELECT id FROM targets WHERE kind='facebook' AND ref=? AND owner_gmail=?",(pg["page_id"],pg["owner_gmail"]))
+            if t:
+                run("UPDATE targets SET name=?,account_id=?,schedule_time=?,daily_count=? WHERE id=?",
+                    (pg["name"],pg["account_id"],d.get("schedule_time","14:00"),int(d.get("daily_count",3)),t["id"])); tid=t["id"]
+            else:
+                tid=run("INSERT INTO targets(kind,name,account_id,owner_gmail,ref,schedule_time,daily_count,language,thumbnail,comments,quality,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("facebook",pg["name"],pg["account_id"],pg["owner_gmail"],pg["page_id"],d.get("schedule_time","14:00"),
+                     int(d.get("daily_count",3)),d.get("language","English"),1,1,"highest",time.time()))
+            run("UPDATE fb_pages SET selected=1 WHERE id=?",(pg["id"],))
+            return self.send_json({"ok":True,"target_id":tid,"page":pg["name"]})
         if not self.can_write(): return self.send_json({"error":"Member approval baqi hai — Admin approve karega"},403)
         if p == "/api/accounts":
             i = run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",

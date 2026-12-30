@@ -112,6 +112,17 @@ body.logged #loginWrap{display:none!important}.spacer{flex:1}.secure{font-weight
 </section>
 
 <section class="page" data-page="facebook">
+ <div class="card"><h2>Facebook Login — Full Access</h2>
+ <p id="fbStatus">Status check ho raha hai…</p>
+ <button class="gold" style="background:#1877f2;color:#fff;font-size:18px;padding:14px 22px" onclick="fbLogin()">📘 Login with Facebook</button>
+ <p><small>Ek baar login karein — aap kay saaray Facebook Pages khud nazar aayen ge. Page select karein, schedule set karein, phir auto uploading isi website kay paas mukammal access say hogi. Permissions: pages_show_list, pages_manage_posts (video publish), pages_read_engagement, pages_manage_engagement.</small></p>
+ <div id="fbSetupSteps"></div>
+ <h3>Admin — Meta App Settings</h3>
+ <input id="fbAppId" placeholder="Meta App ID">
+ <input id="fbAppSecret" type="password" placeholder="Meta App Secret (sirf admin, encrypted save hota hai)">
+ <button onclick="saveFbApp()">Meta App Save Karo</button>
+ <p><small>Redirect URL (Meta app mein yehi lagana hai): <b>https://hk-auto-uploader.onrender.com/auth/facebook/callback</b></small></p></div>
+ <div class="card"><h2>Mere Facebook Pages — Auto List</h2><div id="fbPagesList">Login with Facebook kay baad Pages yahan khud nazar aayen ge.</div></div>
  <div class="card"><h2>Facebook Accounts — Setup</h2>
  <input id="fbname" placeholder="Facebook account / Page naam">
  <input id="fbref" placeholder="Facebook Page ID">
@@ -421,12 +432,25 @@ async function loadAdmin(){const b=await api('/api/admin/board');if(b.error)retu
 
 function statusBadge(t){return '<span class="badge '+(t.status==='done'?'':t.status==='uploading'?'up':'wait')+'">'+(t.paused?'Paused':t.status==='done'?'Uploading ho gayi':t.status==='uploading'?'Uploading ho rahi hai':esc(t.status))+'</span>'}
 function targetRow(t,btn){return '<div class="row"><div><b>'+esc(t.name)+'</b> <small>'+esc(t.kind)+' • '+esc(t.schedule_time)+' • roz '+t.daily_count+' videos • '+esc(t.language)+'</small></div><div>'+statusBadge(t)+' '+(btn||'')+'</div></div>'}
+
+function fbLogin(){location.href='/auth/facebook/start?session='+encodeURIComponent(S)}
+async function saveFbApp(){const r=await api('/api/facebook/app-settings','POST',{app_id:fbAppId.value.trim(),app_secret:fbAppSecret.value.trim()});
+ if(r.error)alert(r.error);else{fbAppSecret.value='';alert('✅ Meta App save ho gaya — ab Login with Facebook dabayen');load()}}
+async function selectFbPage(id){const tm=document.getElementById('fbt_'+id).value||'14:00';const c=+document.getElementById('fbc_'+id).value||3;
+ const r=await api('/api/facebook/select-page','POST',{fb_page_id:id,schedule_time:tm,daily_count:c});
+ if(r.error)alert(r.error);else alert('✅ Page select + schedule set: '+r.page);load()}
+function renderFacebook(fb){fb=fb||{};const conf=!!fb.configured;
+ fbStatus.innerHTML=conf?'✅ <b>Facebook login tayyar hai</b> — Login with Facebook dabayen, Pages khud aa jayen ge.':'⚠️ <b>Meta App ID abhi set nahi</b> — pehlay neechay walay steps say Meta app bana kar Admin App ID/Secret save karein, phir login hoga. Baghair App ID kay Facebook login nahi ho sakta, ye Facebook ka rule hai.';
+ fbSetupSteps.innerHTML=conf?'':'<h3>Setup Steps (ek baar)</h3><ol style="line-height:1.9"><li>developers.facebook.com par jayen, apnay Facebook account say login karein</li><li>My Apps → Create App → type: Business / Other select karein, naam: HK Auto Uploader</li><li>App mein <b>Facebook Login</b> product add karein</li><li>Facebook Login → Settings → Valid OAuth Redirect URIs mein ye lagayen:<br><b>https://hk-auto-uploader.onrender.com/auth/facebook/callback</b></li><li>App Settings → Basic say <b>App ID</b> aur <b>App Secret</b> copy karein</li><li>Nechay Admin fields mein App ID + App Secret save karein</li><li>Phir <b>Login with Facebook</b> dabayen, apna account + Pages allow karein — Pages khud nazar aayen ge</li><li>Note: apnay Pages kay liye app Development mode mein bhi chalega agar aap app kay admin/tester hain; doosray logo kay liye Meta App Review lazmi hai</li></ol>';
+ if(fb.app_id&&!fbAppId.value)fbAppId.value=fb.app_id;
+ const pages=fb.pages||[];
+ fbPagesList.innerHTML=pages.length?pages.map(p=>'<div class="row"><div><b>'+esc(p.name)+'</b> <small>Page ID '+esc(p.page_id)+(p.selected?' • ✅ Selected':'')+'</small></div><div><input type="time" id="fbt_'+p.id+'" value="14:00" style="width:120px"> <input type="number" id="fbc_'+p.id+'" value="3" min="1" style="width:70px"> <button onclick="selectFbPage('+p.id+')">Page Select + Schedule</button></div></div>').join(''):'Login with Facebook kay baad Pages yahan khud nazar aayen ge.'}
 async function load(){if(!S){document.body.classList.remove('logged');return}
  const s=await api('/api/state');if(s.error){document.body.classList.remove('logged');S='';localStorage.removeItem('hk_session');return}
  document.body.classList.add('logged');logoutBtn.style.display='inline-block';IS_ADMIN=!!s.is_admin;
  document.querySelectorAll('[data-admin-nav]').forEach(b=>b.style.display=IS_ADMIN?'block':'none');if(IS_ADMIN)loadAdmin();
  if(!document.querySelector('.page.active'))showPage(localStorage.hk_page||'dashboard');
- applySettings(s.settings);
+ applySettings(s.settings);renderFacebook(s.facebook);
  report.innerHTML=s.report.map(r=>'<span class="badge">'+esc(r.status)+': '+r.n+'</span>').join(' ')||'Abhi koi job nahi';
  const fb=s.accounts.filter(a=>a.kind==='facebook'),yt=s.accounts.filter(a=>a.kind==='youtube');
  dashCounts.innerHTML=[['Facebook Accounts',fb.length],['YouTube Channels',yt.length],['Google Docs',s.docs.length],['Pages / Channels',s.targets.length],['Jobs',s.jobs.length]].map(x=>'<div class="card"><small>'+x[0]+'</small><div style="font-size:30px;font-weight:900">'+x[1]+'</div></div>').join('');
@@ -464,6 +488,6 @@ function changeLogo(input){const f=input.files&&input.files[0];if(!f)return;cons
  SETTINGS.logo=url;appLogo.src=url;localStorage.hk_logo=url;saveSettings()};
  img.src=URL.createObjectURL(f)}
 if(localStorage.hk_logo)appLogo.src=localStorage.hk_logo;
-showPage(localStorage.hk_page||'dashboard');load();setInterval(load,15000);
+showPage(localStorage.hk_page||'dashboard');load();{const fbq=new URLSearchParams(location.search).get('fb');if(fbq){showPage('facebook');if(fbq==='connected')alert('✅ Facebook connect ho gaya — Pages auto list mein nazar aayen ge');else if(fbq==='setup-needed')alert('Pehle Meta App ID/Secret save karein — steps Facebook page par hain');else if(fbq==='login-first')alert('Pehle website par login karein');else alert('Facebook login mukammal nahi hua — dobara try karein');history.replaceState({},'',location.pathname)}}setInterval(load,15000);
 setInterval(()=>{const p=document.getElementById('pages');if(p&&p.scrollHeight>p.clientHeight&&document.querySelector('[data-page="status"]').classList.contains('active')){p.scrollTop+=1;if(p.scrollTop>=p.scrollHeight-p.clientHeight)p.scrollTop=0}},60);
 </script></body></html>
