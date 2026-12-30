@@ -7,7 +7,7 @@ Real Facebook/YouTube upload needs the owner's one-time OAuth/token
 connect (Facebook Graph token / YouTube Data API OAuth). Without it,
 jobs are prepared and marked ready, never faked as uploaded.
 """
-import json, os, re, secrets, socket, sqlite3, subprocess, threading, time
+import hashlib, hmac, json, os, re, secrets, socket, sqlite3, subprocess, threading, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -30,6 +30,7 @@ def db():
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS members(gmail TEXT PRIMARY KEY, status TEXT DEFAULT 'pending', created REAL);
     CREATE TABLE IF NOT EXISTS access_grants(id INTEGER PRIMARY KEY, target_id INTEGER, gmail TEXT, created REAL, UNIQUE(target_id,gmail));
+    CREATE TABLE IF NOT EXISTS credentials(gmail TEXT PRIMARY KEY, salt TEXT, pw_hash TEXT, created REAL);
     """)
     for tbl,col,typ in [("accounts","owner_gmail","TEXT DEFAULT ''"),("targets","owner_gmail","TEXT DEFAULT ''"),
                         ("targets","paused","INTEGER DEFAULT 0"),("targets","ref","TEXT DEFAULT ''"),
@@ -45,6 +46,20 @@ def one(q, a=()):
 def run(q, a=()):
     with _lock:
         c = db(); cur = c.execute(q, a); c.commit(); i = cur.lastrowid; c.close(); return i
+
+def pw_hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200000).hex()
+def check_or_set_password(gmail, password):
+    # Admin dono Gmails ka ek hi shared password: pehli admin login par set,
+    # baad mein dono ke liye wohi lazmi. Member apna pehli login par set karta hai.
+    key = "__admin__" if gmail in ADMIN_GMAILS else gmail
+    row = one("SELECT * FROM credentials WHERE gmail=?", (key,))
+    if not row:
+        salt = secrets.token_hex(16)
+        run("INSERT INTO credentials(gmail,salt,pw_hash,created) VALUES(?,?,?,?)",
+            (key, salt, pw_hash(password, salt), time.time()))
+        return True, True
+    return hmac.compare_digest(pw_hash(password, row["salt"]), row["pw_hash"]), False
 
 # ---------- auto title / description / hashtags ----------
 STOP = set("the a an and or of to in on for with is are this that you your".split())
@@ -245,14 +260,20 @@ class H(BaseHTTPRequestHandler):
         p = urlparse(self.path).path; d = self.body()
         if p == "/api/login":
             gmail = (d.get("gmail") or "").strip().lower()
+            password = d.get("password") or ""
             if "@" not in gmail: return self.send_json({"error":"Sahi Gmail likhein"},400)
+            if len(password) < 4: return self.send_json({"error":"Password likhein (kam az kam 4 characters)"},400)
+            m=one("SELECT status FROM members WHERE gmail=?",(gmail,))
+            if m and m["status"]=="blocked": return self.send_json({"error":"Access blocked hai"},403)
+            ok, newly_set = check_or_set_password(gmail, password)
+            if not ok: return self.send_json({"error":"Ghalat password"},401)
             if gmail in ADMIN_GMAILS:
                 run("INSERT OR IGNORE INTO members(gmail,status,created) VALUES(?,?,?)",(gmail,"admin",time.time()))
             else:
                 run("INSERT OR IGNORE INTO members(gmail,status,created) VALUES(?,?,?)",(gmail,"pending",time.time()))
             tok = secrets.token_hex(16); _sessions[tok] = gmail
             m=one("SELECT status FROM members WHERE gmail=?",(gmail,))
-            return self.send_json({"ok":True,"session":tok,"owner":OWNER,"gmail":gmail,
+            return self.send_json({"ok":True,"session":tok,"owner":OWNER,"gmail":gmail,"password_set":newly_set,
                 "is_admin":gmail in ADMIN_GMAILS,"member_status":m["status"] if m else "pending"})
         if not self.authed(): return self.send_json({"error": "login"}, 401)
         if p == "/api/admin/action":
@@ -266,7 +287,7 @@ class H(BaseHTTPRequestHandler):
                     run("DELETE FROM docs WHERE target_id=?",(t["id"],)); run("DELETE FROM access_grants WHERE target_id=?",(t["id"],))
                 run("DELETE FROM targets WHERE owner_gmail=?",(g,)); run("DELETE FROM accounts WHERE owner_gmail=?",(g,))
                 run("DELETE FROM docs WHERE owner_gmail=?",(g,)); run("DELETE FROM access_grants WHERE gmail=?",(g,))
-                run("DELETE FROM members WHERE gmail=?",(g,))
+                run("DELETE FROM members WHERE gmail=?",(g,)); run("DELETE FROM credentials WHERE gmail=?",(g,))
                 for tok,gm in list(_sessions.items()):
                     if gm==g: _sessions.pop(tok,None)
             elif a=="open_member":
