@@ -21,8 +21,11 @@ OWNER = "HK Auto Uploader"
 _lock = threading.Lock()
 _sessions = {}
 _fb_states = {}
+_gg_states = {}
 FB_SCOPES = "public_profile,pages_show_list,pages_manage_posts,pages_read_engagement,pages_manage_engagement"
 FB_REDIRECT = "https://hk-auto-uploader.onrender.com/auth/facebook/callback"
+GG_SCOPES = "openid email profile https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/drive.readonly"
+GG_REDIRECT = "https://hk-auto-uploader.onrender.com/auth/google/callback"
 
 def db():
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
@@ -37,6 +40,7 @@ def db():
     CREATE TABLE IF NOT EXISTS credentials(gmail TEXT PRIMARY KEY, salt TEXT, pw_hash TEXT, created REAL);
     CREATE TABLE IF NOT EXISTS admins(gmail TEXT PRIMARY KEY, added_by TEXT, created REAL);
     CREATE TABLE IF NOT EXISTS fb_pages(id INTEGER PRIMARY KEY, account_id INTEGER, page_id TEXT, name TEXT, owner_gmail TEXT, selected INTEGER DEFAULT 0, created REAL, UNIQUE(owner_gmail,page_id));
+    CREATE TABLE IF NOT EXISTS yt_channels(id INTEGER PRIMARY KEY, account_id INTEGER, channel_id TEXT, name TEXT, owner_gmail TEXT, selected INTEGER DEFAULT 0, created REAL, UNIQUE(owner_gmail,channel_id));
     """)
     for tbl,col,typ in [("accounts","owner_gmail","TEXT DEFAULT ''"),("targets","owner_gmail","TEXT DEFAULT ''"),
                         ("targets","paused","INTEGER DEFAULT 0"),("targets","ref","TEXT DEFAULT ''"),
@@ -114,6 +118,21 @@ def meta_app():
 def graph_get(path, params):
     url="https://graph.facebook.com/v21.0/"+path+"?"+urllib.parse.urlencode(params)
     with urllib.request.urlopen(url,timeout=30) as r: return json.load(r)
+
+
+def google_app():
+    cid=os.environ.get("GOOGLE_CLIENT_ID",""); secret=os.environ.get("GOOGLE_CLIENT_SECRET","")
+    if not cid:
+        row=one("SELECT v FROM settings WHERE k='google_app'")
+        if row:
+            try:
+                d=json.loads(row["v"]); cid=d.get("client_id",""); secret=dec_secret(d.get("client_secret_enc",""))
+            except Exception: pass
+    return cid, secret
+def http_json(url, data=None, headers=None):
+    body=urllib.parse.urlencode(data).encode() if isinstance(data,dict) else data
+    req=urllib.request.Request(url,data=body,headers=headers or {})
+    with urllib.request.urlopen(req,timeout=30) as r: return json.load(r)
 
 # ---------- auto title / description / hashtags ----------
 STOP = set("the a an and or of to in on for with is are this that you your".split())
@@ -327,9 +346,50 @@ class H(BaseHTTPRequestHandler):
                 return back("connected")
             except Exception:
                 return back("error")
+
+        if p == "/auth/google/start":
+            q=parse_qs(urlparse(self.path).query); gmail=_sessions.get(q.get("session",[""])[0],"")
+            if not gmail:
+                self.send_response(302); self.send_header("Location","/?gg=login-first"); self.end_headers(); return
+            cid,secret=google_app()
+            if not cid or not secret:
+                self.send_response(302); self.send_header("Location","/?gg=setup-needed"); self.end_headers(); return
+            state=secrets.token_urlsafe(24); _gg_states[state]=(gmail,time.time())
+            url="https://accounts.google.com/o/oauth2/v2/auth?"+urllib.parse.urlencode(
+                {"client_id":cid,"redirect_uri":GG_REDIRECT,"state":state,"scope":GG_SCOPES,"response_type":"code","access_type":"offline","prompt":"consent"})
+            self.send_response(302); self.send_header("Location",url); self.end_headers(); return
+        if p == "/auth/google/callback":
+            q=parse_qs(urlparse(self.path).query); state=q.get("state",[""])[0]; code=q.get("code",[""])[0]
+            saved=_gg_states.pop(state,None)
+            def backg(msg):
+                self.send_response(302); self.send_header("Location","/?gg="+msg); self.end_headers()
+            if not saved or time.time()-saved[1]>900 or not code: return backg("error")
+            gmail=saved[0]; cid,secret=google_app()
+            try:
+                tok=http_json("https://oauth2.googleapis.com/token",{"code":code,"client_id":cid,"client_secret":secret,"redirect_uri":GG_REDIRECT,"grant_type":"authorization_code"})
+                access=tok["access_token"]; refresh=tok.get("refresh_token","")
+                # refresh token lazmi hai taake ek baar connect, khud disconnect na ho; purana refresh rakho agar naya na mile
+                old=one("SELECT token FROM accounts WHERE kind='youtube' AND owner_gmail=? ORDER BY id LIMIT 1",(gmail,))
+                stored=enc_secret(refresh) if refresh else (old["token"] if old else enc_secret(access))
+                chans=http_json("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",headers={"Authorization":"Bearer "+access}).get("items",[])
+                if not chans:
+                    acc=one("SELECT id FROM accounts WHERE kind='youtube' AND ref=? AND owner_gmail=?",(gmail,gmail))
+                    if acc: run("UPDATE accounts SET token=? WHERE id=?",(stored,acc["id"]))
+                    else: run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",("youtube","Google / YouTube",gmail,stored,gmail,time.time()))
+                for ch in chans:
+                    name=(ch.get("snippet") or {}).get("title","YouTube Channel"); chid=ch["id"]
+                    pa=one("SELECT id FROM accounts WHERE kind='youtube' AND ref=? AND owner_gmail=?",(chid,gmail))
+                    if pa: run("UPDATE accounts SET name=?,token=? WHERE id=?",(name,stored,pa["id"])); pa_id=pa["id"]
+                    else: pa_id=run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",("youtube",name,chid,stored,gmail,time.time()))
+                    run("INSERT INTO yt_channels(account_id,channel_id,name,owner_gmail,created) VALUES(?,?,?,?,?) ON CONFLICT(owner_gmail,channel_id) DO UPDATE SET account_id=excluded.account_id,name=excluded.name",(pa_id,chid,name,gmail,time.time()))
+                return backg("connected")
+            except Exception:
+                return backg("error")
         if not self.authed(): return self.send_json({"error": "login"}, 401)
         if p == "/api/facebook/status":
             return self.send_json({"configured":bool(meta_app()[0] and meta_app()[1]),"redirect_uri":FB_REDIRECT,"scopes":FB_SCOPES})
+        if p == "/api/google/status":
+            return self.send_json({"configured":bool(google_app()[0] and google_app()[1]),"redirect_uri":GG_REDIRECT,"scopes":GG_SCOPES})
         if p == "/api/admin/board":
             if not self.is_admin(): return self.send_json({"error":"admin only"},403)
             return self.send_json({"admins":admin_list(),"admin_capacity":ADMIN_CAPACITY,"members_unlimited":True,"members":rows("SELECT * FROM members ORDER BY created"),
@@ -354,6 +414,7 @@ class H(BaseHTTPRequestHandler):
                 "settings":json.loads(srow["v"]) if srow else {},
                 "facebook":{"configured":bool(meta_app()[0] and meta_app()[1]),"app_id":meta_app()[0],"redirect_uri":FB_REDIRECT,"scopes":FB_SCOPES,
                 "pages":rows("SELECT id,account_id,page_id,name,owner_gmail,selected FROM fb_pages") if self.is_admin() else rows("SELECT id,account_id,page_id,name,owner_gmail,selected FROM fb_pages WHERE owner_gmail=?",(g,))},
+                "google":{"configured":bool(google_app()[0] and google_app()[1]),"client_id":google_app()[0],"redirect_uri":GG_REDIRECT,"scopes":GG_SCOPES,"channels":rows("SELECT id,account_id,channel_id,name,owner_gmail,selected FROM yt_channels") if self.is_admin() else rows("SELECT id,account_id,channel_id,name,owner_gmail,selected FROM yt_channels WHERE owner_gmail=?",(g,))},
                 "report":rows("SELECT status,COUNT(*) n FROM jobs GROUP BY status") if self.is_admin() else
                     [{"status":st,"n":sum(1 for j in job if j["status"]==st)} for st in sorted({j["status"] for j in job})]})
         self.send_json({"error": "not found"}, 404)
@@ -499,6 +560,27 @@ class H(BaseHTTPRequestHandler):
                      int(d.get("daily_count",3)),d.get("language","English"),1,1,"highest",time.time()))
             run("UPDATE fb_pages SET selected=1 WHERE id=?",(pg["id"],))
             return self.send_json({"ok":True,"target_id":tid,"page":pg["name"]})
+
+        if p == "/api/google/app-settings":
+            if not self.is_admin(): return self.send_json({"error":"admin only"},403)
+            cid=(d.get("client_id") or "").strip(); secret=(d.get("client_secret") or "").strip()
+            if not cid: return self.send_json({"error":"Google OAuth Client ID likhein"},400)
+            if not secret: secret=google_app()[1]
+            if not secret: return self.send_json({"error":"Google OAuth Client Secret likhein"},400)
+            run("INSERT INTO settings(k,v) VALUES('google_app',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(json.dumps({"client_id":cid,"client_secret_enc":enc_secret(secret)}),))
+            return self.send_json({"ok":True,"configured":True,"redirect_uri":GG_REDIRECT})
+        if p == "/api/google/select-channel":
+            if not self.can_write(): return self.send_json({"error":"Member approval baqi hai"},403)
+            ch=one("SELECT * FROM yt_channels WHERE id=?",(d.get("yt_channel_id"),))
+            if not ch: return self.send_json({"error":"Channel nahi mila — pehlay Login with Google karein"},404)
+            if not self.is_admin() and ch["owner_gmail"]!=self.gmail(): return self.send_json({"error":"access nahi"},403)
+            t=one("SELECT id FROM targets WHERE kind='youtube' AND ref=? AND owner_gmail=?",(ch["channel_id"],ch["owner_gmail"]))
+            if t:
+                run("UPDATE targets SET name=?,account_id=?,schedule_time=?,daily_count=? WHERE id=?",(ch["name"],ch["account_id"],d.get("schedule_time","16:00"),int(d.get("daily_count",1)),t["id"])); tid=t["id"]
+            else:
+                tid=run("INSERT INTO targets(kind,name,account_id,owner_gmail,ref,schedule_time,daily_count,language,thumbnail,comments,quality,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",("youtube",ch["name"],ch["account_id"],ch["owner_gmail"],ch["channel_id"],d.get("schedule_time","16:00"),int(d.get("daily_count",1)),d.get("language","English"),1,1,"highest",time.time()))
+            run("UPDATE yt_channels SET selected=1 WHERE id=?",(ch["id"],))
+            return self.send_json({"ok":True,"target_id":tid,"channel":ch["name"]})
         if not self.can_write(): return self.send_json({"error":"Member approval baqi hai — Admin approve karega"},403)
         if p == "/api/accounts":
             i = run("INSERT INTO accounts(kind,name,ref,token,owner_gmail,created) VALUES(?,?,?,?,?,?)",
