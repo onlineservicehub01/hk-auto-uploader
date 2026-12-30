@@ -15,7 +15,8 @@ from urllib.parse import urlparse, parse_qs
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "8090"))
 DB = os.path.join(ROOT, "hk.db")
-ADMIN_GMAILS = {"hammadkhalidjee988@gmail.com", "hammadkhalidjee985@gmail.com"}
+SEED_ADMIN_GMAILS = {"hammadkhalidjee988@gmail.com", "hammadkhalidjee985@gmail.com"}
+ADMIN_CAPACITY = 102  # Admins max 102; Members unlimited, koi member limit nahi
 OWNER = "HK Auto Uploader"
 _lock = threading.Lock()
 _sessions = {}
@@ -31,12 +32,15 @@ def db():
     CREATE TABLE IF NOT EXISTS members(gmail TEXT PRIMARY KEY, status TEXT DEFAULT 'pending', created REAL);
     CREATE TABLE IF NOT EXISTS access_grants(id INTEGER PRIMARY KEY, target_id INTEGER, gmail TEXT, created REAL, UNIQUE(target_id,gmail));
     CREATE TABLE IF NOT EXISTS credentials(gmail TEXT PRIMARY KEY, salt TEXT, pw_hash TEXT, created REAL);
+    CREATE TABLE IF NOT EXISTS admins(gmail TEXT PRIMARY KEY, added_by TEXT, created REAL);
     """)
     for tbl,col,typ in [("accounts","owner_gmail","TEXT DEFAULT ''"),("targets","owner_gmail","TEXT DEFAULT ''"),
                         ("targets","paused","INTEGER DEFAULT 0"),("targets","ref","TEXT DEFAULT ''"),
                         ("docs","owner_gmail","TEXT DEFAULT ''")]:
         cols=[r[1] for r in c.execute(f"PRAGMA table_info({tbl})")]
         if col not in cols: c.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {typ}")
+    for _g in SEED_ADMIN_GMAILS:
+        c.execute("INSERT OR IGNORE INTO admins(gmail,added_by,created) VALUES(?,?,?)",(_g,"system",0))
     c.commit(); return c
 
 def rows(q, a=()):
@@ -47,12 +51,16 @@ def run(q, a=()):
     with _lock:
         c = db(); cur = c.execute(q, a); c.commit(); i = cur.lastrowid; c.close(); return i
 
+def admin_list():
+    return rows("SELECT gmail,added_by,created FROM admins ORDER BY created,gmail")
+def is_admin_gmail(g):
+    return bool(g) and (g in SEED_ADMIN_GMAILS or bool(one("SELECT gmail FROM admins WHERE gmail=?",(g,))))
 def pw_hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200000).hex()
 def check_or_set_password(gmail, password):
     # Admin dono Gmails ka ek hi shared password: pehli admin login par set,
     # baad mein dono ke liye wohi lazmi. Member apna pehli login par set karta hai.
-    key = "__admin__" if gmail in ADMIN_GMAILS else gmail
+    key = "__admin__" if gmail in SEED_ADMIN_GMAILS else gmail  # pehle 2 admin shared password, baaki admin/member apna password
     row = one("SELECT * FROM credentials WHERE gmail=?", (key,))
     if not row:
         salt = secrets.token_hex(16)
@@ -215,7 +223,7 @@ class H(BaseHTTPRequestHandler):
     def gmail(self):
         return _sessions.get(self.headers.get("X-Session"), "")
     def is_admin(self):
-        return self.gmail() in ADMIN_GMAILS
+        return is_admin_gmail(self.gmail())
     def member_status(self):
         if self.is_admin(): return "admin"
         m=one("SELECT status FROM members WHERE gmail=?", (self.gmail(),))
@@ -226,7 +234,7 @@ class H(BaseHTTPRequestHandler):
         p = urlparse(self.path).path
         if p == "/api/health":
             return self.send_json({"ok": True, "app": "HK Auto Uploader", "owner": OWNER,
-                "internet": internet_ok(), "targets": len(rows("SELECT id FROM targets")), "jobs": len(rows("SELECT id FROM jobs"))})
+                "internet": internet_ok(), "admins": len(admin_list()), "admin_capacity": ADMIN_CAPACITY, "members": "unlimited", "targets": len(rows("SELECT id FROM targets")), "jobs": len(rows("SELECT id FROM jobs"))})
         if p in ("/", "/index.html", "/sw.js"):
             f = os.path.join(ROOT, "index.html" if p != "/sw.js" else "sw.js")
             b = open(f, "rb").read()
@@ -235,7 +243,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed(): return self.send_json({"error": "login"}, 401)
         if p == "/api/admin/board":
             if not self.is_admin(): return self.send_json({"error":"admin only"},403)
-            return self.send_json({"members":rows("SELECT * FROM members ORDER BY created"),
+            return self.send_json({"admins":admin_list(),"admin_capacity":ADMIN_CAPACITY,"members_unlimited":True,"members":rows("SELECT * FROM members ORDER BY created"),
                 "accounts":rows("SELECT id,kind,name,ref,owner_gmail FROM accounts"),
                 "targets":rows("SELECT * FROM targets"),"docs":rows("SELECT * FROM docs"),
                 "grants":rows("SELECT * FROM access_grants"),
@@ -269,22 +277,37 @@ class H(BaseHTTPRequestHandler):
             if m and m["status"]=="blocked": return self.send_json({"error":"Access blocked hai"},403)
             ok, newly_set = check_or_set_password(gmail, password)
             if not ok: return self.send_json({"error":"Ghalat password"},401)
-            if gmail in ADMIN_GMAILS:
+            if is_admin_gmail(gmail):
                 run("INSERT OR IGNORE INTO members(gmail,status,created) VALUES(?,?,?)",(gmail,"admin",time.time()))
             else:
                 run("INSERT OR IGNORE INTO members(gmail,status,created) VALUES(?,?,?)",(gmail,"pending",time.time()))
             tok = secrets.token_hex(16); _sessions[tok] = gmail
             m=one("SELECT status FROM members WHERE gmail=?",(gmail,))
             return self.send_json({"ok":True,"session":tok,"owner":OWNER,"gmail":gmail,"password_set":newly_set,
-                "is_admin":gmail in ADMIN_GMAILS,"member_status":m["status"] if m else "pending"})
+                "is_admin":is_admin_gmail(gmail),"member_status":m["status"] if m else "pending"})
         if not self.authed(): return self.send_json({"error": "login"}, 401)
         if p == "/api/admin/action":
             if not self.is_admin(): return self.send_json({"error":"admin only"},403)
             a=d.get("action"); g=(d.get("member_gmail") or "").strip().lower()
-            if a in ("approve","block"):
+            if a=="add_admin":
+                ag=(d.get("admin_gmail") or g or "").strip().lower()
+                if "@" not in ag: return self.send_json({"error":"Sahi admin Gmail likhein"},400)
+                if is_admin_gmail(ag): return self.send_json({"error":"Ye pehlay say admin hai"},409)
+                if len(admin_list())>=ADMIN_CAPACITY: return self.send_json({"error":"Admin capacity full hai (102)"},409)
+                run("INSERT INTO admins(gmail,added_by,created) VALUES(?,?,?)",(ag,self.gmail(),time.time()))
+                run("INSERT INTO members(gmail,status,created) VALUES(?,?,?) ON CONFLICT(gmail) DO UPDATE SET status='admin'",(ag,"admin",time.time()))
+            elif a=="remove_admin":
+                ag=(d.get("admin_gmail") or g or "").strip().lower()
+                if ag in SEED_ADMIN_GMAILS: return self.send_json({"error":"Pehle 2 admin remove nahi ho sakte"},403)
+                run("DELETE FROM admins WHERE gmail=?",(ag,))
+                run("UPDATE members SET status='approved' WHERE gmail=?",(ag,))
+                for tok,gm in list(_sessions.items()):
+                    if gm==ag: _sessions.pop(tok,None)
+            elif a in ("approve","block"):
                 run("INSERT INTO members(gmail,status,created) VALUES(?,?,?) ON CONFLICT(gmail) DO UPDATE SET status=excluded.status",
                     (g,"approved" if a=="approve" else "blocked",time.time()))
             elif a=="remove_member":
+                if is_admin_gmail(g): return self.send_json({"error":"Admin ko pehlay admin list say remove karein"},403)
                 for t in rows("SELECT id FROM targets WHERE owner_gmail=?",(g,)):
                     run("DELETE FROM docs WHERE target_id=?",(t["id"],)); run("DELETE FROM access_grants WHERE target_id=?",(t["id"],))
                 run("DELETE FROM targets WHERE owner_gmail=?",(g,)); run("DELETE FROM accounts WHERE owner_gmail=?",(g,))
