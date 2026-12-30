@@ -251,8 +251,10 @@ class H(BaseHTTPRequestHandler):
                 tids=[t["id"] for t in tgt]
                 doc=[d for d in rows("SELECT * FROM docs") if d["owner_gmail"]==g or d["target_id"] in tids]
                 job=[j for j in rows("SELECT * FROM jobs ORDER BY id DESC LIMIT 200") if j["target_id"] in tids][:100]
+            srow=one("SELECT v FROM settings WHERE k=?",("user:"+g,))
             return self.send_json({"gmail":g,"is_admin":self.is_admin(),"member_status":self.member_status(),
                 "accounts":acc,"targets":tgt,"docs":doc,"jobs":job,
+                "settings":json.loads(srow["v"]) if srow else {},
                 "report":rows("SELECT status,COUNT(*) n FROM jobs GROUP BY status") if self.is_admin() else
                     [{"status":st,"n":sum(1 for j in job if j["status"]==st)} for st in sorted({j["status"] for j in job})]})
         self.send_json({"error": "not found"}, 404)
@@ -381,6 +383,22 @@ class H(BaseHTTPRequestHandler):
             if t.get("paused"): return self.send_json({"error":"Uploading paused hai"},409)
             threading.Thread(target=process_target, args=(t,), daemon=True).start()
             return self.send_json({"ok": True, "started": t["name"]})
+        if p == "/api/settings":
+            st=d.get("settings") or {}
+            if not isinstance(st,dict): return self.send_json({"error":"settings sahi nahi"},400)
+            run("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                ("user:"+self.gmail(),json.dumps(st)))
+            return self.send_json({"ok":True,"settings":st})
+        if p == "/api/target-update":
+            t=one("SELECT * FROM targets WHERE id=?",(d.get("target_id"),))
+            if not t: return self.send_json({"error":"target nahi mila"},404)
+            if not self.is_admin() and t.get("owner_gmail")!=self.gmail() and not one("SELECT id FROM access_grants WHERE target_id=? AND gmail=?",(t["id"],self.gmail())):
+                return self.send_json({"error":"access nahi"},403)
+            f={k:d.get(k,t[k]) for k in ("name","kind","schedule_time","daily_count","language","quality","ref")}
+            run("UPDATE targets SET name=?,kind=?,schedule_time=?,daily_count=?,language=?,quality=?,ref=?,thumbnail=?,comments=? WHERE id=?",
+                (f["name"],f["kind"],f["schedule_time"],int(f["daily_count"]),f["language"],f["quality"],f["ref"],
+                 1 if d.get("thumbnail",t["thumbnail"]) else 0,1 if d.get("comments",t["comments"]) else 0,t["id"]))
+            return self.send_json({"ok":True})
         if p == "/api/pack-test":
             title, desc, tags = make_pack(d, d.get("language", "English"), d.get("target_name", ""))
             return self.send_json({"title": title, "description": desc, "hashtags": tags})
